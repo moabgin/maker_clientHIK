@@ -1,0 +1,387 @@
+import os
+import time
+import json
+import logging
+from dotenv import load_dotenv
+from watchdog.observers import Observer
+from watchdog.events import FileSystemEventHandler
+import requests
+import sys
+import time
+import threading
+from concurrent.futures import ThreadPoolExecutor
+import numpy as np
+from ctypes import *
+import cv2
+
+
+g_isRunning = True
+
+
+VERSION = "1.2.0"
+
+# 配置日志
+logging.basicConfig(level=logging.INFO,
+                    format='%(asctime)s - %(message)s',
+                    datefmt='%Y-%m-%d %H:%M:%S')
+
+# 加载环境变量
+load_dotenv()
+
+WORKMODE = os.getenv("workmode", "monitor")
+MONITOR_DIR = os.getenv("monitor_dir", "./monitor")
+API_KEY = os.getenv("api_key")
+API_ENDPOINT = os.getenv("api_endpoint", "http://127.0.0.1:5000/")
+OPERATOR_ID = os.getenv("operator_id", "op_001")
+CAMERA_ID = os.getenv("camera_id", "cam_01")
+BATCH_NO = os.getenv("batch_no", "001")
+CONFIG_FILE = "last_config.json"
+AUTO_DELETE = os.getenv("AUTO_DELETE", "false").lower() == "true"
+
+# 全局ID追踪字典，每个相机ID对应一个now_id
+now_id = {}
+
+# 创建线程池用于异步上传图像（最多50个并发上传）
+upload_executor = ThreadPoolExecutor(max_workers=50, thread_name_prefix="upload")
+
+# 自动采集部分
+
+def hardwareTriggerGrabThread(cam, cam_user_id):
+    """硬触发采集线程"""
+    frame = IMV_Frame()
+    isRunning = True
+    
+    # 确保保存目录存在
+    save_dir = MONITOR_DIR
+    if not os.path.exists(save_dir):
+        os.makedirs(save_dir)
+    
+    while isRunning:
+        # 等待硬件触发信号后获取图像
+        # timeout设置较长，等待外部触发
+        nRet = cam.IMV_GetFrame(frame, 1000)  # 1秒超时
+        
+        if IMV_OK != nRet:
+            if nRet != IMV_TIMEOUT:
+                print(f"{cam_user_id}: Get frame failed! ErrorCode[{nRet}]")
+            continue
+            
+        logging.info(f"{cam_user_id}: Hardware triggered! Get frame blockId = [{frame.frameInfo.blockId}]")
+            
+        try:
+            # 转换为numpy数组
+            img = frame_to_numpy(frame, cam_user_id)
+
+            # 保存图像
+            timestamp = int(time.time() * 1000)
+            filename = f"{timestamp}_{cam_user_id}_{frame.frameInfo.blockId}.png"
+            filepath = os.path.join(save_dir, filename)
+            
+            cv2.imwrite(filepath, img)
+            logging.info(f"{cam_user_id}: 图像已保存: {filepath}")
+            
+            # 异步上传图像
+            upload_executor.submit(upload_image_to_server, filepath, cam_user_id)
+            
+        except Exception as e:
+            logging.error(f"{cam_user_id}: 处理图像时出错: {e}")
+        
+        # 释放帧
+        nRet = cam.IMV_ReleaseFrame(frame)
+        if IMV_OK != nRet:
+            print(f"Release frame failed! ErrorCode[{nRet}]")
+
+def setHardwareTriggerConf(cam):
+    nRet = cam.IMV_SetEnumFeatureSymbol("TriggerSource", "Line1")
+    if IMV_OK != nRet:
+        print("Set triggerSource value failed! ErrorCode[%d]" % nRet)
+        return nRet
+
+    nRet = cam.IMV_SetEnumFeatureSymbol("AcquisitionMode", "Continuous")
+    if IMV_OK != nRet:
+        print("Set acquisitionMode value failed! ErrorCode[%d]" % nRet)
+        return nRet
+
+    nRet = cam.IMV_SetEnumFeatureSymbol("TriggerMode", "On")
+    if IMV_OK != nRet:
+        print("Set triggerMode value failed! ErrorCode[%d]" % nRet)
+        return nRet
+
+    return nRet
+
+def frame_to_numpy(frame, type):
+    """
+    type:
+        "0" -> BayerGB8 -> BGR
+        "1" -> Mono8    -> Gray
+    """
+
+    width = frame.frameInfo.width
+    height = frame.frameInfo.height
+
+    size = width * height
+
+    # ===== 正确处理 pData 指针 =====
+    buf = ctypes.cast(
+        frame.pData,
+        ctypes.POINTER(ctypes.c_ubyte * size)
+    ).contents
+
+    raw = np.frombuffer(buf, dtype=np.uint8)
+    raw = raw.reshape((height, width))
+
+    if type == "0":
+        # BayerGB8 -> BGR
+        img = cv2.cvtColor(raw, cv2.COLOR_BAYER_GB2BGR)
+        return img
+
+    elif type == "1":
+        # Mono8
+        return raw
+
+    else:
+        raise ValueError(f"Unsupported type: {type}")
+
+
+def single_camera(user_id):
+    cam=MvCamera()
+    # 创建设备句柄
+    # Create device handle
+    # nRet=cam.IMV_CreateHandle(IMV_ECreateHandleMode.modeByIndex,byref(c_void_p(int(nConnectionNum)-1)))
+    nRet=cam.IMV_CreateHandle(IMV_ECreateHandleMode.modeByDeviceUserID,c_char_p(user_id.encode("ascii")))
+
+    if IMV_OK != nRet:
+        print("Create devHandle failed! ErrorCode",nRet)
+        sys.exit()
+        
+    # 打开相机
+    # Open the camera
+    nRet=cam.IMV_Open()
+    if IMV_OK != nRet:
+        print("Open devHandle failed! ErrorCode",nRet)
+        sys.exit()
+    # 设置硬触发模式 
+    # Set hardware trigger mode  
+    nRet=setHardwareTriggerConf(cam)
+        
+    if IMV_OK != nRet:
+        print("Set TriggerMode failed! ErrorCode",nRet)
+        sys.exit()
+        
+    # 开始采集
+    cam.IMV_StartGrabbing()
+
+    # 启动采集线程
+    hThread = threading.Thread(target=hardwareTriggerGrabThread, args=(cam, user_id))
+    hThread.start()
+
+
+def upload_image_to_server(file_path, camera_id=None):
+    """上传图像到服务器的通用函数"""
+    filename = os.path.basename(file_path)
+    base_url = API_ENDPOINT.rstrip('/')
+    url = f"{base_url}/api/v1/client/images/upload"
+
+    headers = {
+        "x-api-key": API_KEY
+    }
+
+    # 构造表单数据
+    data = {
+        "operator_id": OPERATOR_ID,
+        "batch_no": BATCH_NO,
+        "camera_id": camera_id or CAMERA_ID
+    }
+
+    try:
+        global now_id
+        cam_id = camera_id or CAMERA_ID
+        current_id = now_id.get(cam_id, 0)
+        
+        with open(file_path, 'rb') as f:
+            files = {'image': (filename, f)}
+            logging.info(f"正在上传: {filename} (LensID: {current_id}, Camera: {cam_id}) 到 {url}")
+            response = requests.post(url, headers=headers, files=files, data=data)
+            
+        if response.status_code == 201:
+            logging.info(f"上传成功: {response.json().get('data').get('lens_id')}")
+            next_id = response.json().get('data').get('next_lens_id')
+            if current_id + 1 != next_id:
+                logging.warning(f"ID 不连续: 可能是其他用户提交，期望 ID {current_id + 1}，但得到 {next_id}")
+            now_id[cam_id] = next_id
+            return True
+        else:
+            logging.error(f"上传失败: {response.status_code} - {response.text}")
+            return False
+    except Exception as e:
+        logging.error(f"上传过程中发生错误: {e}")
+        return False
+    finally:
+        if AUTO_DELETE and os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+                logging.info(f"已删除本地文件: {file_path}")
+            except Exception as e:
+                logging.error(f"删除文件失败: {e}")
+
+
+class FileUploadHandler(FileSystemEventHandler):
+    def on_created(self, event):
+        if event.is_directory:
+            return
+        
+        logging.info(f"检测到新文件: {event.src_path}")
+        # 等待文件写入完成
+        time.sleep(1) 
+        # 异步上传图像
+        upload_executor.submit(upload_image_to_server, event.src_path)
+
+def start_monitoring():
+    event_handler = FileUploadHandler()
+    observer = Observer()
+    observer.schedule(event_handler, MONITOR_DIR, recursive=True)
+    observer.start()
+    logging.info(f"开始监控文件夹: {MONITOR_DIR}")
+    
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        observer.stop()
+    observer.join()
+    # if WORKMODE == "monitor":
+
+def setup_batch_no():
+    global BATCH_NO
+    last_config = {}
+    
+    # 尝试读取上次配置
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+                last_config = json.load(f)
+        except Exception as e:
+            logging.warning(f"读取上次配置失败: {e}")
+
+    last_batch = last_config.get("batch_no")
+    
+    if last_batch:
+        print(f"\n发现上次使用的批次号: [{last_batch}]")
+        # 默认选项为 Y (沿用)
+        choice = input("是否沿用该批次号? (Y/n): ").strip().lower()
+        if choice in ['', 'y', 'yes']:
+            BATCH_NO = last_batch
+        else:
+            new_batch = input(f"请输入新的批次号 (当前默认: {BATCH_NO}): ").strip()
+            if new_batch:
+                BATCH_NO = new_batch
+    else:
+        # 没有上次记录，询问用户确认当前配置
+        print(f"\n未发现上次记录，当前配置批次号: [{BATCH_NO}]")
+        choice = input("是否使用该批次号? (Y/n): ").strip().lower()
+        if choice not in ['', 'y', 'yes']:
+            new_batch = input("请输入新的批次号: ").strip()
+            if new_batch:
+                BATCH_NO = new_batch
+
+    logging.info(f"当前使用的批次号: {BATCH_NO}")
+
+    # 保存本次配置
+    try:
+        last_config['batch_no'] = BATCH_NO
+        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+            json.dump(last_config, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logging.error(f"保存配置失败: {e}")
+
+
+def get_now_id(camera_id):
+    url = f"{API_ENDPOINT.rstrip('/')}/api/v1/client/get_id/{camera_id}"
+    response = requests.get(url)
+    if response.status_code == 200:
+        data = response.json()
+        return data.get("data", {}).get("current_id")
+    else:
+        logging.error(f"获取当前 ID 失败: {response.status_code} - {response.text}")
+        raise Exception("获取当前 ID 失败")
+
+def get_update():
+    url = f"{API_ENDPOINT.rstrip('/')}/api/v1/client/version"
+    response = requests.get(url)
+    if response.status_code == 200:
+        data = response.json()
+        return data.get("data", {}).get("latest_version"), data.get("data", {}).get("download_url")
+
+
+
+if __name__ == "__main__":
+    logging.info(f"Marker Client 版本: {VERSION}，检查更新中...")
+    try:        
+        latest_version, download_url = get_update()
+        if latest_version and latest_version != VERSION:
+            logging.info(f"发现新版本: {latest_version}，请点击下方链接下载最新版本。")
+            logging.info(f"下载链接: {download_url}")
+            exit(0)
+        else:
+            logging.info("当前已是最新版本。")
+    except Exception as e:
+        logging.warning(f"检查更新失败: {e}")
+    
+    # 设置批次号（monitor 和 trigger 模式都需要）
+    if WORKMODE in ["monitor", "trigger"]:
+        setup_batch_no()
+
+    # 初始化：输出当前设置的变量
+    logging.info(f"工作模式: {WORKMODE}")
+    logging.info(f"监控目录: {MONITOR_DIR}")
+    logging.info(f"API 端点: {API_ENDPOINT}")
+    logging.info(f"操作员ID: {OPERATOR_ID}")
+    logging.info(f"相机ID: {CAMERA_ID}")
+    logging.info(f"批次号: {BATCH_NO}")
+    logging.info(f"=" * 40)
+    logging.info(f"开始获取当前 ID...")
+    try:
+        # global now_id
+        # 为每个相机ID获取对应的now_id
+        camera_ids = [cid.strip() for cid in CAMERA_ID.split(',')]
+        for cam_id in camera_ids:
+            now_id[cam_id] = get_now_id(cam_id)
+            logging.info(f"相机 {cam_id} 当前 ID: {now_id[cam_id]}")
+    except Exception as e:
+        logging.error(f"获取当前 ID 失败: {e}")
+        exit(1)
+
+    if WORKMODE == "monitor":
+        start_monitoring()
+    elif WORKMODE == "trigger":
+
+
+        deviceList=IMV_DeviceList()
+        interfaceType=IMV_EInterfaceType.interfaceTypeAll
+        
+        # 枚举设备
+        # Enumerate device
+        nRet=MvCamera.IMV_EnumDevices(deviceList,interfaceType)
+        if IMV_OK != nRet:
+            print("Enumeration devices failed! ErrorCode",nRet)
+            sys.exit()
+
+        # 支持多个相机ID，用逗号分隔
+        camera_ids = [cid.strip() for cid in CAMERA_ID.split(',')]
+        logging.info(f"启动硬件触发模式，相机数量: {len(camera_ids)}")
+        
+        threads = []
+        for cam_id in camera_ids:
+            t = threading.Thread(target=single_camera, args=(str(cam_id),))
+            t.start()
+            threads.append(t)
+            logging.info(f"相机线程已启动: {cam_id}")
+        
+        # 等待所有线程
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            logging.info("接收到停止信号，正在退出...")
+    else:
+        logging.warning(f"未知的工作模式: {WORKMODE}，程序退出。")
